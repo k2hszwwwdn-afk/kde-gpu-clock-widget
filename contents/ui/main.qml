@@ -7,14 +7,22 @@ import org.kde.plasma.plasma5support as Plasma5Support
 PlasmoidItem {
     id: root
 
-    // Session-only history of graphics clock values in MHz
+    // Session-only history: { gr: GPU MHz, mem: VRAM MHz, throttled: bool }
     property var history: []
     readonly property int maxPoints: 120
-    property int currentMHz: 0
+    property var graphItem: null
+    property int currentGr: 0
+    property int currentMem: 0
+    property bool currentThrottled: false
 
     Plasmoid.backgroundHints: plasmoid.configuration.transparentBackground
         ? PlasmaCore.Types.NoBackground
         : PlasmaCore.Types.DefaultBackground
+
+    function repaintGraph() {
+        if (graphItem)
+            graphItem.requestPaint();
+    }
 
     preferredRepresentation: fullRepresentation
 
@@ -23,20 +31,28 @@ PlasmoidItem {
         engine: "executable"
         connectedSources: []
         onNewData: function (source, data) {
-            const value = parseInt(String(data["stdout"]).trim());
-            if (!isNaN(value)) {
-                root.currentMHz = value;
-                const h = root.history.slice();
-                h.push(value);
-                if (h.length > root.maxPoints)
-                    h.shift();
-                root.history = h;
-                graph.requestPaint();
+            // Output: "<gpu MHz>, <vram MHz>, <throttle bitmask hex>"
+            const parts = String(data["stdout"]).trim().split(",");
+            if (parts.length >= 3) {
+                const gr = parseInt(parts[0]);
+                const mem = parseInt(parts[1]);
+                const throttled = parseInt(parts[2], 16) !== 0;
+                if (!isNaN(gr) && !isNaN(mem)) {
+                    root.currentGr = gr;
+                    root.currentMem = mem;
+                    root.currentThrottled = throttled;
+                    const h = root.history.slice();
+                    h.push({ gr: gr, mem: mem, throttled: throttled });
+                    if (h.length > root.maxPoints)
+                        h.shift();
+                    root.history = h;
+                    root.repaintGraph();
+                }
             }
             disconnectSource(source);
         }
         function poll() {
-            connectSource("nvidia-smi --query-gpu=clocks.gr --format=csv,noheader,nounits");
+            connectSource("nvidia-smi --query-gpu=clocks.gr,clocks.mem,clocks_throttle_reasons.active --format=csv,noheader,nounits");
         }
     }
 
@@ -58,22 +74,35 @@ PlasmoidItem {
             radius: 6
         }
 
-        PlasmaComponents.Label {
-            id: title
+        Column {
+            id: legend
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.margins: 10
-            text: i18n("GPU Clock: %1 MHz", root.currentMHz)
-            font.bold: true
+            spacing: 2
+
+            PlasmaComponents.Label {
+                text: i18n("<font color='#7b61ff'>■</font> Clockspeed (GPU): %1 MHz", root.currentGr)
+                textFormat: Text.RichText
+            }
+            PlasmaComponents.Label {
+                text: i18n("<font color='#4caf50'>■</font> Clockspeed (VRAM): %1 MHz", root.currentMem)
+                textFormat: Text.RichText
+            }
+            PlasmaComponents.Label {
+                text: i18n("<font color='#888888'>■</font> Throttling: %1", root.currentThrottled ? i18n("SW_POWER_CAP") : i18n("None"))
+                textFormat: Text.RichText
+            }
         }
 
         Canvas {
             id: graph
             anchors.left: parent.left
             anchors.right: parent.right
-            anchors.top: title.bottom
+            anchors.top: legend.bottom
             anchors.bottom: parent.bottom
             anchors.margins: 10
+            Component.onCompleted: root.graphItem = graph
 
             onPaint: {
                 const ctx = getContext("2d");
@@ -91,19 +120,38 @@ PlasmoidItem {
                 const data = root.history;
                 if (data.length < 2)
                     return;
-                const maxVal = Math.max(2000, ...data) * 1.05;
-                ctx.strokeStyle = "#7b61ff";
-                ctx.lineWidth = 2;
-                ctx.beginPath();
+
+                const step = width / (root.maxPoints - 1);
+
+                // Shade every sample where throttling was active
+                ctx.fillStyle = "rgba(160,160,160,0.35)";
                 for (let i = 0; i < data.length; i++) {
-                    const x = width * i / (root.maxPoints - 1);
-                    const y = height - (data[i] / maxVal) * height;
-                    if (i === 0)
-                        ctx.moveTo(x, y);
-                    else
-                        ctx.lineTo(x, y);
+                    if (data[i].throttled)
+                        ctx.fillRect(width * i / (root.maxPoints - 1) - step / 2, 0, step, height);
                 }
-                ctx.stroke();
+
+                let maxVal = 2000;
+                for (let i = 0; i < data.length; i++)
+                    maxVal = Math.max(maxVal, data[i].gr, data[i].mem);
+                maxVal *= 1.05;
+
+                function drawLine(key, color) {
+                    ctx.strokeStyle = color;
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    for (let i = 0; i < data.length; i++) {
+                        const x = width * i / (root.maxPoints - 1);
+                        const y = height - (data[i][key] / maxVal) * height;
+                        if (i === 0)
+                            ctx.moveTo(x, y);
+                        else
+                            ctx.lineTo(x, y);
+                    }
+                    ctx.stroke();
+                }
+
+                drawLine("mem", "#4caf50");
+                drawLine("gr", "#7b61ff");
             }
         }
     }
